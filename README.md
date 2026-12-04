@@ -70,3 +70,236 @@ python scripts/smoke.py --url http://localhost:8080/v1/decide
 Start-Sleep -Seconds 10
 docker compose run --rm --no-deps setup python -m scripts.close_case --list
 
+
+
+
+1. What we are building
+Your goal is:
+Train a new model → review it → run one promotion script → application loads it without restarting containers.
+The same model-loading approach should work on EC2 now and EKS later, with local-file support for development.
+
+2. How the system works
+A. Training and registration
+~/infra/run-training-and-register.sh
+This runs your training flow and registers a candidate in SageMaker Model Registry.
+The associated S3 outputs include:
+
+A training archive containing model.json and a training report.
+An evaluation report.
+Registry metadata pointing to those files.
+
+Training creates a candidate. It should not automatically mean that candidate is safe to release.
+B. Model promotion
+~/infra/model-promoter/lambda_function.py
+We changed the existing fraud-model-promoter Lambda from approval-event handling to an explicitly invoked release operation.
+It checks:
+
+The requested package belongs to your allowed group.
+Training completed and the approval state is eligible.
+Artifact locations are within the permitted S3 location.
+The JSON model has valid features and coefficients.
+The evaluation and training reports identify the same model checksum/version.
+Your existing synthetic raw-ML checks passed.
+
+For a release, it then:
+
+Uploads the verified model artifact.
+Marks the package Approved.
+Publishes the live manifest last.
+
+A dry run performs validation without approval or publication.
+Important: approval and S3 publication are separate operations, not one transaction. A failed publication can leave a package Approved but not live.
+C. S3 release structure
+
+
+
+Location
+Purpose
+
+
+
+
+Training execution directory
+Training archive and evaluation evidence
+
+
+artifacts/<sha256>/model.json
+Released model, addressed by its checksum
+
+
+live/manifest.json
+Identifies the model the application should load
+
+
+
+The manifest contains the model version, SHA-256 checksum, artifact key, and schema information.
+The manifest points to the model; it does not contain the model itself.
+
+3. How the application loads models
+Your existing decision_service/active_loader.py already:
+
+Polls S3 every 30 seconds.
+Downloads and validates a candidate artifact.
+Verifies its SHA-256 checksum.
+Runs a dummy inference warm-up.
+Atomically replaces the in-memory model snapshot.
+Keeps the previous model when refresh fails.
+
+Each application request captures a snapshot, so a refresh does not modify the model halfway through that request.
+You have three decision-service containers, with two workers each. Each of the six workers maintains its own model snapshot and polling thread.
+Updates are gradual across workers—not an instantaneous fleet-wide switch.
+We retained JSON models. Switching to joblib is unnecessary.
+
+4. Why containers were being recreated
+Originally, your loader accepted only checksums supplied through:
+
+ACTIVE_MODEL_SHA256: local baseline authorization.
+ACTIVE_RELOAD_TEST_SHA256: candidate authorization.
+
+Each new model has a different checksum. Your old promotion script therefore:
+Published model → edited Compose checksum → recreated containers → verified workers
+That automated deployment, but was not restart-free promotion.
+When you saw Compose starting containers, the diagnostics confirmed:
+
+The promotion script still contained Docker/Compose commands.
+Containers still used fraud-detection:model-reload-metrics-v1.
+Containers had no MODEL_URI setting.
+
+Updating source files alone had not updated the running application.
+
+5. The new restart-free design
+We provided changes for two capabilities.
+Unified MODEL_URI selection
+
+
+
+Mode
+Model source
+
+
+
+
+Local development
+file:///models/model_v1.json
+
+
+AWS
+s3://fraud-models-215409407944-us-east-1/live/manifest.json
+
+
+
+Local mode reloads the trusted local JSON file. S3 mode loads the release referenced by the manifest.
+Signed release authorization
+Instead of authorizing every new model through an environment checksum:
+
+The promoter signs the exact manifest bytes using AWS KMS.
+The loader verifies the signature using a configured signing-key ARN.
+It verifies the downloaded artifact’s checksum against that authenticated manifest.
+It validates, warms up, and swaps the model.
+
+Signature verification establishes release authenticity; checksum verification establishes artifact integrity. Both remain necessary.
+The signature is stored in S3 object metadata alongside the manifest.
+
+6. What is confirmed versus still pending
+
+
+
+Item
+Evidence/status
+
+
+
+
+Manual promoter deployed and dry run working
+Confirmed
+
+
+Package 6 model matched S3 artifact
+Confirmed
+
+
+All six workers loaded package 6
+Confirmed at that verification
+
+
+Signed-loader source markers exist
+Confirmed
+
+
+Promoter signing-key setting exists
+Confirmed
+
+
+Package 8 selected by old promotion script
+Confirmed; containers were recreated
+
+
+Valid signed manifest verified
+Not yet demonstrated
+
+
+Updated MODEL_URI image running
+Not yet demonstrated
+
+
+Replacement Lambda-only promotion script installed
+Not yet demonstrated
+
+
+New daily release loads without recreation
+Not yet demonstrated
+
+
+
+The last instructions supplied the remaining installation steps. We have not yet seen their results, so we cannot call restart-free loading complete.
+
+7. What your scripts are for
+
+
+
+File
+When to use
+
+
+
+
+run-training-and-register.sh
+Create a new candidate
+
+
+promote-model-live.sh
+Release a reviewed candidate; replacement version must be Lambda-only
+
+
+compare-models.sh
+Compare newest registered artifact, live S3 model, and running workers
+
+
+deploy-manual-promoter.sh
+Deploy Lambda code changes—not daily model releases; signing configuration must be preserved
+
+
+compose-model-reload.yaml
+Persist application image and loader settings
+
+
+create-model-promoter-lambda.sh
+Old deployment script; do not run unchanged
+
+
+approve-and-verify-promotion.sh
+Old approval workflow; superseded
+
+
+
+
+8. Important remaining safeguards
+
+IAM: your EC2 role had AdministratorAccess. Adding Verify permission does not remove its ability to sign or change permissions. An authorized administrator must separate serving and release access.
+Replay: signatures alone do not prevent republishing an older signed manifest; restricted writes and release-order controls still matter.
+Startup: the updated S3 integration requires a valid signed release at startup. Later refresh failures retain the last good model in memory.
+Quality: successful deployment does not prove the earlier false-positive problem is fixed. Your evaluation remains synthetic/raw-ML-only, and the training timestamp-backdating issue needs correction before relying on its results.
+
+Final intended daily workflow
+Train → review evaluation → run promotion → wait for polling → verify six workers → run regression.
+No daily Compose edits, image builds, or container recreation—once the one-time updated-loader deployment is completed and tested.
