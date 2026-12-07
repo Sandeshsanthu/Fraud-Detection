@@ -83,3 +83,4 @@ services:
       - ./feature_updater:/app/feature_updater
     depends_on:
       setup: {condition: service_completed_successfully}
+

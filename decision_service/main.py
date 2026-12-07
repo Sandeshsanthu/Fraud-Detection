@@ -4,6 +4,8 @@
 Budget rules: strict timeout on the feature read, circuit breaker if DynamoDB is down, safe fallback
 decision on ANY failure, and Kinesis publishing is fire-and-forget."""
 import asyncio, os, threading, time
+import socket
+import uuid
 from collections import OrderedDict, defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
@@ -15,6 +17,9 @@ from pydantic import BaseModel, Field
 
 from common.aws import client
 from decision_service import stepup                                # CHANGED (C4)
+from decision_service.active_loader import ActiveLoader
+from decision_service.candidate import Candidate
+from decision_service.candidate_loader import CandidateLoader
 from decision_service.config import LiveConfig
 from decision_service.engine import Model, decide_core, fallback_decision, parse_ts
 from decision_service.publisher import Publisher
@@ -109,6 +114,9 @@ def _release_slot(_fut):
 
 
 def _model_for(cfg):
+    # One snapshot supplies both scoring and event identity.
+    if S.active_loader is not None:
+        return S.active_loader.snapshot()
     path = cfg["ml"]["model_path"]
     if path != S.model_path:                  # config change = model deploy / rollback
         try:
@@ -122,6 +130,8 @@ def _model_for(cfg):
 
 @asynccontextmanager
 async def lifespan(app):
+    # Stable for this worker lifetime; changes after a worker restart.
+    S.worker_id = f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex}"
     S.cfg = LiveConfig(CONFIG_PATH)
     S.ddb = client("dynamodb", fast=True)
     S.ddb_admin = client("dynamodb")          # CHANGED (C4): normal timeouts; verify is off the 50 ms path
@@ -134,8 +144,55 @@ async def lifespan(app):
     S.local_touched, S.model, S.model_path = {}, None, None
     if not STEPUP_SECRET:                     # CHANGED (C4): fail safe, never sign with an empty key
         print("[stepup] STEPUP_SECRET not set: no challenge tokens, verify returns 503", flush=True)
+    # MODEL_URI_SIGNED_RELEASE_V1
+    S.active_loader = None
+    if os.environ.get("MODEL_URI"):
+        baseline = os.environ.get("ACTIVE_MODEL_SHA256", "").strip()
+        if not baseline:
+            raise ValueError("Baseline checksum required for bootstrap.")
+        S.active_loader = ActiveLoader(
+            S.cfg.get()["ml"]["model_path"], {baseline}
+        )
+        if not S.active_loader.refresh_once():
+            raise RuntimeError("Initial MODEL_URI load failed; startup stopped.")
+    else:
+        if os.environ.get("ACTIVE_S3_RELOAD", "0") == "1":
+            allowed = os.environ.get("ACTIVE_MODEL_SHA256", "").strip()
+            if not allowed:
+                raise ValueError("Explicit active-model checksum required.")
+            # The baseline remains mandatory; extra authorization is opt-in.
+            authorized = {allowed}
+            test_checksum = os.environ.get("ACTIVE_RELOAD_TEST_SHA256", "").strip()
+            if test_checksum:
+                authorized.add(test_checksum)
+            S.active_loader = ActiveLoader(
+                S.cfg.get()["ml"]["model_path"], authorized
+            )
+            if S.active_loader.snapshot().sha256 != allowed:
+                raise ValueError("Startup model must match the baseline checksum.")
+            if S.active_loader.snapshot().version != "v1":
+                raise ValueError("This integration stage permits local v1 only.")
     _model_for(S.cfg.get())
-    yield
+    candidate_path = os.environ.get("SHADOW_MODEL_PATH", "")
+    S.candidate_loader = None
+    if os.environ.get("SHADOW_S3_RELOAD", "0") == "1":
+        S.candidate_loader = CandidateLoader(candidate_path)
+        S.candidate = S.candidate_loader
+        S.candidate_loader.start()
+    else:
+        S.candidate = Candidate(candidate_path)
+    try:
+        if S.active_loader is not None:
+            S.active_loader.start()
+        yield
+    finally:
+        # Attempt both shutdowns without blocking the event loop.
+        try:
+            if S.active_loader is not None:
+                await asyncio.to_thread(S.active_loader.stop)
+        finally:
+            if S.candidate_loader is not None:
+                await asyncio.to_thread(S.candidate_loader.stop)
 
 
 app = FastAPI(lifespan=lifespan)
@@ -155,6 +212,7 @@ async def decide(txn: Txn, request: Request):
         return S.idem[key]
 
     cfg = S.cfg.get()
+    active_model = None
     d = txn.model_dump()
     item, reason = None, None
     if not S.breaker.allow():
@@ -190,7 +248,8 @@ async def decide(txn: Txn, request: Request):
             M["no_history"] += 1
         ets = parse_ts(txn.event_time)
         local = [(ts, i) for ts, i in S.local[txn.card_token] if ets - 300 <= ts <= ets]
-        res = decide_core(d, item, local, cfg, _model_for(cfg), time.time(), skip_ml)
+        active_model = _model_for(cfg)
+        res = decide_core(d, item, local, cfg, active_model, time.time(), skip_ml)
         S.local[txn.card_token].append((ets, txn.transaction_id))
         S.local_touched[txn.card_token] = time.monotonic()
         if len(S.local_touched) > 50000:                          # sweep idle cards
@@ -203,6 +262,7 @@ async def decide(txn: Txn, request: Request):
             M["feature_age_s_sum"] += f["feature_age_s"]
             M["feature_age_s_count"] += 1
 
+    candidate_fields = S.candidate.observe(res, cfg)
     latency = (time.perf_counter() - t0) * 1000
     reply = {"decision": res["decision"], "score": res["score"], "reasons": res["reasons"],
              "fallback": res["fallback"], "latency_ms": round(latency, 2)}
@@ -220,7 +280,13 @@ async def decide(txn: Txn, request: Request):
         "amount_minor": txn.amount_minor, "channel": txn.channel, "merchant": d["merchant"],
         "device_id": txn.device_id, "decision": res["decision"], "score": res["score"],
         "shadow_decision": res.get("shadow"), "reasons": res["reasons"], "fallback": res["fallback"],
-        "features": res["features"], "decided_at": time.time()})
+        "features": res["features"], "decided_at": time.time(),
+        "model_version": active_model.version if active_model else None,
+        "model_sha256": getattr(active_model, "sha256", None),
+        "active_ml_evaluated": res["score"] is not None,
+        "feature_schema": "engine-vector-v1",
+        "worker_id": S.worker_id,
+        **candidate_fields})
 
     M["decisions_" + res["decision"]] += 1
     M["latency_ms_sum"] += latency
@@ -252,33 +318,139 @@ def _conditional(call, metric, **kw):
 
 @app.post("/v1/stepup/verify")
 def stepup_verify(req: VerifyReq):
-    """CHANGED (C4): a plain def, so FastAPI runs it in its own threads, away from the decide path.
-    Order: signature + expiry -> burn the challenge (one attempt only) -> OTP -> trust the device."""
-    if not STEPUP_SECRET:
-        raise HTTPException(status_code=503, detail="step-up not configured")
+    """Authenticate the challenge, retain the outcome, then trust the device."""
+    from botocore.exceptions import BotoCoreError
+    from decision_service.stepup_feedback import persist_attempt
+
+    bucket = os.environ.get("LABEL_BUCKET", "").strip()
+    if not STEPUP_SECRET or not STEPUP_OTP or not bucket:
+        raise HTTPException(
+            status_code=503, detail="step-up not configured"
+        )
+
     try:
-        claim = stepup.verify(req.token, time.time(), STEPUP_SECRET)   # device comes from the TOKEN
+        claim = stepup.verify(req.token, time.time(), STEPUP_SECRET)
     except stepup.InvalidChallenge:
+        # Untrusted/expired tokens cannot provide trusted transaction feedback.
         _reject("bad_token")
-    _conditional(S.ddb_admin.put_item, "reused", TableName=USED_TABLE,
-                 ConditionExpression="attribute_not_exists(jti)",
-                 Item={"jti": {"S": claim["jti"]}, "expires_at": {"N": str(claim["exp"] + 86400)}})
-    if not stepup.otp_ok(req.otp, STEPUP_OTP):         # checked AFTER burning: no second guess
+
+    verified = stepup.otp_ok(req.otp, STEPUP_OTP)
+
+    try:
+        # Pure OTP comparison occurs first, but no result is accepted until
+        # the conditional write has consumed the challenge exactly once.
+        _conditional(
+            persist_attempt,
+            "reused",
+            ddb=S.ddb_admin,
+            table=USED_TABLE,
+            bucket=bucket,
+            claim=claim,
+            verified=verified,
+            now=time.time(),
+        )
+    except BotoCoreError:
+        # ClientError is already handled by _conditional; transport errors
+        # must also fail safely without exposing credentials or request data.
+        M["stepup_feedback_unavailable"] += 1
+        raise HTTPException(
+            status_code=503, detail="try again later"
+        ) from None
+    except ValueError:
+        M["stepup_feedback_invalid"] += 1
+        raise HTTPException(
+            status_code=503, detail="step-up unavailable"
+        ) from None
+
+    if not verified:
         _reject("bad_otp")
-    _conditional(S.ddb_admin.update_item, "refused", TableName=TABLE,
-                 Key={"card_token": {"S": claim["card"]}},
-                 UpdateExpression="ADD known_devices :d",            # touches only this one field
-                 ConditionExpression="attribute_exists(card_token) AND "
-                                     "(attribute_not_exists(blocked) OR blocked = :f)",
-                 ExpressionAttributeValues={":d": {"SS": [claim["dev"]]}, ":f": {"BOOL": False}})
+
+    try:
+        _conditional(
+            S.ddb_admin.update_item,
+            "refused",
+            TableName=TABLE,
+            Key={"card_token": {"S": claim["card"]}},
+            UpdateExpression="ADD known_devices :d",
+            ConditionExpression=(
+                "attribute_exists(card_token) AND "
+                "(attribute_not_exists(blocked) OR blocked = :f)"
+            ),
+            ExpressionAttributeValues={
+                ":d": {"SS": [claim["dev"]]},
+                ":f": {"BOOL": False},
+            },
+        )
+    except BotoCoreError:
+        raise HTTPException(
+            status_code=503, detail="try again later"
+        ) from None
+
     M["stepup_verified"] += 1
     return {"status": "verified"}
 
 
 @app.get("/metrics", response_class=PlainTextResponse)
 def metrics():
+    def label(value):
+        # Escape dynamic values using Prometheus text-format rules.
+        escaped = str(value).replace("\\", "\\\\")
+        escaped = escaped.replace("\n", "\\n").replace('"', '\\"')
+        return f'"{escaped}"'
+
+    worker_label = f"worker_id={label(S.worker_id)}"
     lines = [f"fraud_{k.lower()} {v}" for k, v in sorted(M.items())]
-    lines += [f"fraud_publish_sent {S.pub.sent}", f"fraud_publish_failed {S.pub.failed}",
-              f"fraud_publish_dropped {S.pub.dropped}", f"fraud_publish_queue {S.pub.q.qsize()}",
-              f"fraud_breaker_open {int(not S.breaker.allow())}"]
+    lines.extend([
+        f"fraud_publish_sent {S.pub.sent}",
+        f"fraud_publish_failed {S.pub.failed}",
+        f"fraud_publish_dropped {S.pub.dropped}",
+        f"fraud_publish_queue {S.pub.q.qsize()}",
+        f"fraud_breaker_open {int(not S.breaker.allow())}",
+        f"fraud_worker_info{{{worker_label}}} 1",
+    ])
+
+    if S.active_loader is not None:
+        # One snapshot keeps the reported version and checksum consistent.
+        active_status = S.active_loader.status()
+        model_labels = ",".join([
+            worker_label,
+            f"version={label(active_status['version'])}",
+            f"sha256={label(active_status['sha256'])}",
+        ])
+        lines.extend([
+            "fraud_active_reload_enabled 1",
+            f"fraud_active_model_info{{{model_labels}}} 1",
+            f"fraud_active_reload_successes {active_status['reload_successes']}",
+            f"fraud_active_reload_failures {active_status['reload_failures']}",
+            (
+                "fraud_active_refresh_attempted "
+                f"{int(active_status['last_refresh_ok'] is not None)}"
+            ),
+            (
+                "fraud_active_last_refresh_ok "
+                f"{int(active_status['last_refresh_ok'] is True)}"
+            ),
+        ])
+    else:
+        # Do not imply that current disk bytes match the in-memory model.
+        lines.append("fraud_active_reload_enabled 0")
+
+    if S.candidate_loader is not None:
+        status = S.candidate_loader.status()
+        lines.extend([
+            "fraud_candidate_reload_enabled 1",
+            f"fraud_candidate_reload_successes {status['reload_successes']}",
+            f"fraud_candidate_reload_failures {status['reload_failures']}",
+            (
+                "fraud_candidate_refresh_attempted "
+                f"{int(status['last_refresh_ok'] is not None)}"
+            ),
+            (
+                "fraud_candidate_last_refresh_ok "
+                f"{int(status['last_refresh_ok'] is True)}"
+            ),
+        ])
+    else:
+        lines.append("fraud_candidate_reload_enabled 0")
+
     return "\n".join(lines) + "\n"

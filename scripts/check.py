@@ -3,13 +3,15 @@
 actually did (decisions written by the label writer, cases written by the case creator).
   docker compose run --rm --no-deps setup python -m scripts.check
 """
-import json, os
+import json
+import os
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 
 from common.aws import client, resource
 
-LABELS = os.environ.get("LABELS_FILE", "/data/labels.jsonl")
+DEFAULT_LABELS = "/data/labels.jsonl" if os.path.exists("/data/labels.jsonl") else "data/labels.jsonl"
+LABELS = os.environ.get("LABELS_FILE", DEFAULT_LABELS)
 FLAGGED = ("DECLINE", "STEP_UP")
 
 
@@ -32,11 +34,12 @@ def main():
             truth[r["transaction_id"]] = (r["label"], r["scenario_id"])
 
     s3 = client("s3")
+    bucket = os.environ.get("LABEL_BUCKET", "fraud-labels")
     keys = []
-    for page in s3.get_paginator("list_objects_v2").paginate(Bucket="fraud-labels", Prefix="decisions/"):
+    for page in s3.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix="decisions/"):
         keys += [o["Key"] for o in page.get("Contents", [])]
     with ThreadPoolExecutor(16) as ex:
-        evts = list(ex.map(lambda k: json.loads(s3.get_object(Bucket="fraud-labels", Key=k)["Body"].read()), keys))
+        evts = list(ex.map(lambda k: json.loads(s3.get_object(Bucket=bucket, Key=k)["Body"].read()), keys))
     seen = {e["event_id"]: e for e in evts}
     print(f"payments in truth file: {len(truth)}   decisions stored by label writer: {len(seen)}")
     if len(seen) < len(truth):

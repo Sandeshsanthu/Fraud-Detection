@@ -7,6 +7,7 @@ from botocore.exceptions import ClientError
 
 from common.aws import client, resource
 from common.kinesis_reader import StreamReader
+from consumers.decision_writer import write_decision
 
 STREAM = os.environ.get("STREAM_NAME", "payment-events")
 BUCKET = os.environ.get("LABEL_BUCKET", "fraud-labels")
@@ -116,9 +117,8 @@ def alert_sender(evt):
 
 
 def label_writer(evt):
-    """Deterministic key = event_id, so a duplicate just overwrites itself. Features are stored AS THEY WERE
-    at payment time, which is exactly what training needs."""
-    s3.put_object(Bucket=BUCKET, Key=f"decisions/{evt['event_id']}.json", Body=json.dumps(evt).encode())
+    """Persist partitioned snapshots and legacy-compatible copies."""
+    write_decision(s3, BUCKET, evt)
 
 
 def worker(name, handler):

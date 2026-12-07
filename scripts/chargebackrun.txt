@@ -1,0 +1,11 @@
+cd ~/Fraud-Detection
+python3 -m scripts.simulate_chargebacks \
+  --payments /tmp/cb_test/payments.jsonl \
+  --labels /tmp/cb_test/labels.jsonl \
+  --seed 99
+
+sleep 5
+aws s3 ls s3://fraud-labels-215409407944-us-east-1/chargebacks/ --recursive --region us-east-1 | head -n 5
+SAMPLE_CB=$(aws s3 ls s3://fraud-labels-215409407944-us-east-1/chargebacks/ --recursive --region us-east-1 | head -n 1 | awk '{print $4}')
+[[ -n "$SAMPLE_CB" ]] && aws s3 cp "s3://fraud-labels-215409407944-us-east-1/${SAMPLE_CB}" - --region us-east-1 | python3 -m json.tool
+
