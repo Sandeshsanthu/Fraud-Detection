@@ -154,7 +154,11 @@ async def lifespan(app):
             S.cfg.get()["ml"]["model_path"], {baseline}
         )
         if not S.active_loader.refresh_once():
-            raise RuntimeError("Initial MODEL_URI load failed; startup stopped.")
+            print(
+                "[model] initial signed S3 refresh failed; "
+                "keeping local baseline and retrying in background",
+                flush=True,
+            )
     else:
         if os.environ.get("ACTIVE_S3_RELOAD", "0") == "1":
             allowed = os.environ.get("ACTIVE_MODEL_SHA256", "").strip()

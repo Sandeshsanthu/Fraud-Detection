@@ -28,6 +28,7 @@ x-env: &env
 services:
   decision-service:
     <<: *py
+    image: "sandeshs/fraud-detection:${IMAGE_TAG:?Set IMAGE_TAG to the CI-published short SHA}"
     command:
       - uvicorn
       - decision_service.main:app
@@ -44,14 +45,11 @@ services:
       # Fixed OTP is for synthetic sandbox testing only.
       STEPUP_TEST_OTP: "123456"
 
-      # --- Sandbox Recovery Mode (Active: uses local /models) ---
-      MODEL_URI: ""
-      ACTIVE_S3_RELOAD: "0"
+      # Local model is the startup baseline; signed live releases are polled.
+      MODEL_URI: "s3://fraud-models-215409407944-us-east-1/live/manifest.json"
+      MODEL_SIGNING_KEY_ARN: "arn:aws:kms:us-east-1:215409407944:key/94d87e26-e46c-4f18-9ad6-f6ebd19b126d"
+      ACTIVE_MODEL_SHA256: "1e773eea7f76c486130c09d7903bd828f9b2cb3afac25831524df2654a920f5d"
 
-      # --- S3 Model Reload Settings (Disabled for synthetic tests) ---
-      # MODEL_URI: "s3://fraud-models-215409407944-us-east-1/live/manifest.json"
-      # MODEL_SIGNING_KEY_ARN: "arn:aws:kms:us-east-1:215409407944:key/94d87e26-e46c-4f18-9ad6-f6ebd19b126d"
-      # ACTIVE_MODEL_SHA256: "1e773eea7f76c486130c09d7903bd828f9b2cb3afac25831524df2654a920f5d"
     volumes:
       - type: bind
         source: ${HOME}/Fraud-Detection/config
