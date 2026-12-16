@@ -3,7 +3,7 @@ name: fraudaws
 
 x-py: &py
   # Unified image tag across all Python services
-  image: fraud-detection:model-uri-v1
+  image: sandeshs/fraud-detection:34b902c
   restart: "no"
   cap_drop:
     - ALL

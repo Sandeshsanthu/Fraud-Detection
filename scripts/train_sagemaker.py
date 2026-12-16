@@ -91,7 +91,7 @@ def train(train_path, validation_path, model_dir, version, minimum=10):
     if max(train_times) >= min(val_times):
         raise ValueError("Validation must follow all training events.")
 
-    classifier = LogisticRegression(C=1.0, solver="lbfgs", max_iter=3000)
+    classifier = LogisticRegression(C=0.25, class_weight="balanced", solver="lbfgs", max_iter=3000)
     with warnings.catch_warnings():
         warnings.simplefilter("error", ConvergenceWarning)
         classifier.fit(x_train, y_train)
