@@ -40,7 +40,7 @@ curl -sS -X POST http://localhost:8080/v1/decide \
     \"channel\": \"ECOM\",
     \"entry_mode\": \"ecom\",
     \"merchant\": {\"id\": \"m_00002\", \"mcc\": \"7995\", \"country\": \"US\"},
-    \"device_id\": \"dev_unknown_new_5\"
+    \"device_id\": \"dev_unknown_new_7\"
   }" | tee /tmp/stepup.json | python3 -m json.tool
 
 

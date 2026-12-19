@@ -303,3 +303,74 @@ Quality: successful deployment does not prove the earlier false-positive problem
 Final intended daily workflow
 Train → review evaluation → run promotion → wait for polling → verify six workers → run regression.
 No daily Compose edits, image builds, or container recreation—once the one-time updated-loader deployment is completed and tested.
+
+
+
+
+
+Your application updates the model object in memory—not the container or Python process. The model is data that the running application can replace.
+How it works
+1. Promotion publishes a new release
+When you run promote-model-live.sh, the Lambda:
+
+Validates the candidate and its evaluation.
+Publishes the model JSON to its checksum-based S3 path.
+Signs and publishes the updated live/manifest.json.
+
+It does not run Docker or restart decision-service.
+2. A background thread checks S3
+Each of your six application workers has its own background loader thread.
+Approximately every 30 seconds, that thread reads the manifest and verifies its signature with KMS. It compares the manifest’s model version and checksum with its current snapshot.
+If they match, it keeps the existing model. If they differ, it prepares the new one.
+3. The loader prepares the new model separately
+While requests continue using the current model, the background thread:
+
+Downloads the new JSON artifact.
+Checks its SHA-256 against the signed manifest.
+Validates the feature names and coefficients.
+Builds an immutable model snapshot.
+Runs a dummy prediction to warm it up.
+
+The current model remains active throughout preparation.
+4. It swaps the active reference
+Once validation succeeds, the loader briefly takes a lock and replaces its reference to the current snapshot.
+Conceptually:
+Before: active reference → model 8
+After: active reference → model 9
+It does not modify model 8’s coefficients in place. It replaces the reference with a fully prepared model 9 snapshot.
+5. Requests remain consistent
+Your request handler captures the model snapshot once.
+
+
+
+Request timing
+Model used
+
+
+
+
+Captured its snapshot before the swap
+Continues using model 8
+
+
+Captures its snapshot after the swap
+Uses model 9
+
+
+
+An in-flight request keeps its old snapshot alive until it finishes. It does not switch models halfway through scoring.
+6. Failure keeps the last good model
+If downloading, signature checking, checksum verification, parsing, or warm-up fails, the loader does not swap. It keeps serving with the current model and records the refresh failure.
+This protection applies after successful startup; your S3-mode startup requires an initial valid signed release.
+Why we know it worked
+Your verification showed the same container IDs and the same six worker identities before and after promotion, but their reported model changed from package 8 to package 9.
+That demonstrates that the existing processes loaded the replacement in memory.
+Two important limits
+
+Workers update independently. During the polling window, some may serve the old model while others serve the new one.
+Only compatible model data changes this way. Changes to Python code, dependencies, or the feature-processing implementation still require an application deployment.
+
+Think of it as replacing a document an application is reading, rather than reinstalling the application itself.
+
+
+next replacement of this things 
