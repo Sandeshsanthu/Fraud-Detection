@@ -107,6 +107,15 @@ def build_dataset(decisions, feedback, as_of, maturity_days):
         if features["count_5m"] < 0 or features["amount_ratio"] < 0:
             raise ValueError("Negative count or amount ratio.")
 
+        # Rule-blocked transactions are handled by rules, not ML.
+        reasons = event.get("reasons", [])
+        if (
+            features.get("blocked") is True
+            or (isinstance(reasons, list) and "RULE_BLOCKED" in reasons)
+        ):
+            counts["rule_blocked"] += 1
+            continue
+
         truth = resolve_labels(event_id, labels[event_id], as_of)
         if truth["status"] != "resolved":
             counts[truth["status"]] += 1

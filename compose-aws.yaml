@@ -3,7 +3,7 @@ name: fraudaws
 
 x-py: &py
   # Unified image tag across all Python services
-  image: sandeshs/fraud-detection:34b902c
+  image: "sandeshs/fraud-detection:${IMAGE_TAG:-452a7bc}"
   restart: "no"
   cap_drop:
     - ALL
@@ -28,7 +28,6 @@ x-env: &env
 services:
   decision-service:
     <<: *py
-    image: "sandeshs/fraud-detection:${IMAGE_TAG:?Set IMAGE_TAG to the CI-published short SHA}"
     command:
       - uvicorn
       - decision_service.main:app
